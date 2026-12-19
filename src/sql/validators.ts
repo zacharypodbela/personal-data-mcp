@@ -257,6 +257,28 @@ export const AlterTableOperationSchema = z.discriminatedUnion("action", [
     action: z.literal("set_column_comment"),
     column_name: z.string().min(1),
     comment: z.string().trim().min(1, "comment must be non-empty")
+  }),
+  z.object({
+    action: z.literal("drop_not_null"),
+    column_name: z.string().min(1)
+  }),
+  z.object({
+    action: z.literal("set_not_null"),
+    column_name: z.string().min(1)
+  }),
+  z.object({
+    action: z.literal("set_default"),
+    column_name: z.string().min(1),
+    default: z.string().min(1)
+  }),
+  z.object({
+    action: z.literal("drop_default"),
+    column_name: z.string().min(1)
+  }),
+  z.object({
+    action: z.literal("alter_column_type"),
+    column_name: z.string().min(1),
+    new_type: z.string().min(1)
   })
 ]);
 
@@ -267,18 +289,40 @@ export const AlterTableInputSchema = z.object({
 
 export type AlterTableInput = z.infer<typeof AlterTableInputSchema>;
 
+export const ALTER_TABLE_ACTIONS = [
+  "add_column",
+  "rename_table",
+  "rename_column",
+  "set_table_comment",
+  "set_column_comment",
+  "drop_not_null",
+  "set_not_null",
+  "set_default",
+  "drop_default",
+  "alter_column_type"
+] as const;
+
+// Non-destructive operations whose names happen to start with "drop".
+const ALLOWED_DROP_ACTIONS = new Set(["drop_not_null", "drop_default"]);
+
 export function buildAlterTableStatements(input: unknown): {
   tableName: string;
   commandTag: string;
   objectIdentity: string;
   sqls: string[];
+  /** Present for alter_column_type: the handler must verify the change is a lossless widening first. */
+  typeChange?: { columnName: string; newType: string };
 } {
   // Explicitly give a clear error if someone tries destructive operations
   if (input && typeof input === "object" && "operation" in input) {
     const op = (input as { operation?: { action?: string } }).operation;
-    if (op?.action && /drop|truncate|delete/i.test(op.action)) {
+    if (
+      op?.action &&
+      /drop|truncate|delete/i.test(op.action) &&
+      !ALLOWED_DROP_ACTIONS.has(op.action.toLowerCase())
+    ) {
       throw new Error(
-        `Destructive DDL action "${op.action}" is blocked by alter_table. Only additive/safe operations (add_column, rename_table, rename_column, set_table_comment, set_column_comment) are allowed.`
+        `Destructive DDL action "${op.action}" is blocked by alter_table. Only non-destructive operations (${ALTER_TABLE_ACTIONS.join(", ")}) are allowed.`
       );
     }
   }
@@ -358,7 +402,185 @@ export function buildAlterTableStatements(input: unknown): {
         sqls: [format("COMMENT ON COLUMN public.%I.%I IS %L", tableName, colName, comment)]
       };
     }
+    case "drop_not_null":
+    case "set_not_null":
+    case "drop_default": {
+      const colName = assertSafeIdentifier(op.column_name, "column");
+      const clause =
+        op.action === "drop_not_null" ? "DROP NOT NULL" : op.action === "set_not_null" ? "SET NOT NULL" : "DROP DEFAULT";
+      return {
+        tableName,
+        commandTag: "ALTER TABLE",
+        objectIdentity: `public.${tableName}`,
+        sqls: [format(`ALTER TABLE public.%I ALTER COLUMN %I ${clause}`, tableName, colName)]
+      };
+    }
+    case "set_default": {
+      const colName = assertSafeIdentifier(op.column_name, "column");
+      const defaultExpr = assertSafeDefaultExpr(op.default);
+      return {
+        tableName,
+        commandTag: "ALTER TABLE",
+        objectIdentity: `public.${tableName}`,
+        sqls: [format("ALTER TABLE public.%I ALTER COLUMN %I SET DEFAULT %s", tableName, colName, defaultExpr)]
+      };
+    }
+    case "alter_column_type": {
+      const colName = assertSafeIdentifier(op.column_name, "column");
+      const newType = assertAllowedColumnType(op.new_type);
+      return {
+        tableName,
+        commandTag: "ALTER TABLE",
+        objectIdentity: `public.${tableName}`,
+        sqls: [format("ALTER TABLE public.%I ALTER COLUMN %I TYPE %s", tableName, colName, newType)],
+        typeChange: { columnName: colName, newType }
+      };
+    }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless type widening checks (used by alter_table alter_column_type)
+// ---------------------------------------------------------------------------
+
+interface ParsedPgType {
+  base: string;
+  params: number[];
+  arrayDims: number;
+}
+
+const TYPE_ALIASES: Record<string, string> = {
+  int2: "smallint",
+  smallint: "smallint",
+  int4: "integer",
+  int: "integer",
+  integer: "integer",
+  int8: "bigint",
+  bigint: "bigint",
+  float4: "real",
+  real: "real",
+  float8: "double precision",
+  "double precision": "double precision",
+  bool: "boolean",
+  boolean: "boolean",
+  "character varying": "varchar",
+  varchar: "varchar",
+  bpchar: "char",
+  character: "char",
+  char: "char",
+  decimal: "numeric",
+  numeric: "numeric",
+  "timestamp without time zone": "timestamp",
+  timestamp: "timestamp",
+  "timestamp with time zone": "timestamptz",
+  timestamptz: "timestamptz",
+  "time without time zone": "time",
+  time: "time",
+  "time with time zone": "timetz",
+  timetz: "timetz"
+};
+
+/** Parse a Postgres type name (as returned by format_type or supplied by a client) into a normalized form. */
+export function parsePgType(raw: string): ParsedPgType | null {
+  let s = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!s || /[;'"]|--|\/\*|\*\//.test(s)) return null;
+  let arrayDims = 0;
+  while (s.endsWith("[]")) {
+    arrayDims++;
+    s = s.slice(0, -2).trim();
+  }
+  const m = s.match(/^([a-z][a-z0-9 ]*?)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$/);
+  if (!m) return null;
+  const rawBase = m[1].trim();
+  const base = TYPE_ALIASES[rawBase] ?? rawBase;
+  const params: number[] = [];
+  if (m[2] !== undefined) params.push(Number(m[2]));
+  if (m[3] !== undefined) params.push(Number(m[3]));
+  return { base, params, arrayDims };
+}
+
+function sameType(a: ParsedPgType, b: ParsedPgType): boolean {
+  if (a.base !== b.base || a.arrayDims !== b.arrayDims || a.params.length !== b.params.length) return false;
+  if (a.base === "numeric" && a.params.length === 1) {
+    // numeric(p) == numeric(p,0)
+    return a.params[0] === b.params[0];
+  }
+  return a.params.every((p, i) => p === b.params[i]);
+}
+
+function scalarWidening(from: ParsedPgType, to: ParsedPgType): boolean {
+  const f = from.base;
+  const t = to.base;
+  const tNoParams = to.params.length === 0;
+
+  // Same base type with compatible modifiers
+  if (f === t) {
+    if (sameType(from, to)) return true;
+    if (f === "varchar") {
+      if (from.params.length === 0) return false; // unbounded -> bounded is narrowing
+      if (to.params.length === 0) return true; // bounded -> unbounded
+      return to.params[0] >= from.params[0];
+    }
+    if (f === "numeric") {
+      if (from.params.length === 0) return false; // unbounded -> bounded is narrowing
+      if (to.params.length === 0) return true; // bounded -> unbounded
+      const [p1, s1 = 0] = from.params;
+      const [p2, s2 = 0] = to.params;
+      return s2 >= s1 && p2 - s2 >= p1 - s1;
+    }
+    return false;
+  }
+
+  // varchar(n) / varchar -> text; char(n) -> text only if it fits (treated same as varchar)
+  if ((f === "varchar" || f === "char" || f === "numeric") && t === "text" && tNoParams) return true;
+  if (f === "char" && t === "varchar") {
+    if (from.params.length === 0) return false;
+    return to.params.length === 0 || to.params[0] >= from.params[0];
+  }
+
+  const simple: Record<string, string[]> = {
+    smallint: ["integer", "bigint", "real", "double precision", "text"],
+    integer: ["bigint", "double precision", "text"],
+    bigint: ["text"],
+    real: ["double precision", "text"],
+    "double precision": ["text"],
+    date: ["timestamp", "timestamptz", "text"],
+    timestamp: ["timestamptz", "text"],
+    timestamptz: ["text"],
+    time: ["text"],
+    boolean: ["text"],
+    uuid: ["text"],
+    json: ["jsonb", "text"],
+    jsonb: ["text"]
+  };
+  if (tNoParams && simple[f]?.includes(t)) return true;
+
+  // Integer family -> numeric: target must be able to hold every value of the source exactly.
+  const intDigits: Record<string, number> = { smallint: 5, integer: 10, bigint: 19 };
+  if (f in intDigits && t === "numeric") {
+    if (to.params.length === 0) return true;
+    const [p2, s2 = 0] = to.params;
+    return p2 - s2 >= intDigits[f];
+  }
+  // real / double precision -> numeric: only unbounded numeric stores every float exactly.
+  if ((f === "real" || f === "double precision") && t === "numeric") return tNoParams;
+
+  return false;
+}
+
+/**
+ * Returns true only when converting a column from `fromType` to `toType` can never lose
+ * information (a strict widening, or the same type). Unknown / unparseable types are only
+ * accepted when they are textually identical.
+ */
+export function isLosslessTypeWidening(fromType: string, toType: string): boolean {
+  const from = parsePgType(fromType);
+  const to = parsePgType(toType);
+  if (!from || !to) {
+    return fromType.trim().toLowerCase() === toType.trim().toLowerCase();
+  }
+  if (from.arrayDims !== to.arrayDims) return false;
+  return scalarWidening(from, to);
 }
 
 export type WhereValue =
@@ -553,4 +775,28 @@ export function buildDeleteStatement(
   const { clause, params } = buildWhereClause(where, 1);
   const sql = format("DELETE FROM public.%I WHERE %s RETURNING *", tableName, clause);
   return { sql, params };
+}
+
+/**
+ * SQL returning the current type of a column (as format_type renders it) for a table in public.
+ * Parameters: $1 = table name, $2 = column name.
+ */
+export const COLUMN_TYPE_LOOKUP_SQL = `
+  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod) AS current_type
+  FROM pg_catalog.pg_attribute a
+  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relname = $1
+    AND a.attname = $2
+    AND a.attnum > 0
+    AND NOT a.attisdropped
+`;
+
+export function assertLosslessTypeChange(tableName: string, columnName: string, currentType: string, newType: string): void {
+  if (!isLosslessTypeWidening(currentType, newType)) {
+    throw new Error(
+      `alter_column_type rejected for public.${tableName}.${columnName}: changing type from "${currentType}" to "${newType}" is not a lossless widening. alter_column_type only allows lossless widenings (e.g. integer -> bigint, numeric(8,2) -> numeric, varchar(50) -> text, date -> timestamptz).`
+    );
+  }
 }

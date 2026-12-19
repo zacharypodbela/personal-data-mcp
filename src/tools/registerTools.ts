@@ -3,7 +3,9 @@ import { z } from "zod";
 import type { DatabasePools } from "../db.js";
 import {
   AlterTableOperationSchema,
+  COLUMN_TYPE_LOOKUP_SQL,
   ColumnDefinitionSchema,
+  assertLosslessTypeChange,
   assertSafeIdentifier,
   buildAlterTableStatements,
   buildCreateTableStatements,
@@ -273,7 +275,12 @@ export function registerPersonalDataTools(
   // 5. alter_table
   server.tool(
     "alter_table",
-    "Apply safe, additive schema changes to a public table: add_column (requires non-empty comment), rename_table, rename_column, set_table_comment, or set_column_comment. Destructive operations (DROP TABLE, DROP COLUMN, TRUNCATE) are blocked.",
+    "Apply non-destructive schema changes to a public table. Supported operations (operation.action): " +
+      "add_column (requires non-empty comment), rename_table, rename_column, set_table_comment, set_column_comment, " +
+      "drop_not_null (make a column nullable), set_not_null (fails if any existing row is NULL), " +
+      "set_default (default must be a safe literal or now()/CURRENT_TIMESTAMP/CURRENT_DATE/gen_random_uuid()/etc.), drop_default, " +
+      "alter_column_type (lossless widenings only, e.g. integer -> bigint/numeric/double precision/text, numeric(p,s) -> wider numeric or unbounded numeric, varchar(n) -> varchar(m>=n)/text, date -> timestamp/timestamptz; narrowing or lossy casts such as numeric -> integer, integer -> real, timestamptz -> date are rejected). " +
+      "Destructive operations (DROP TABLE, DROP COLUMN, TRUNCATE) are blocked.",
     {
       table: z.string().min(1).describe("Target table name in public schema"),
       operation: AlterTableOperationSchema.describe("Safe alter operation to perform")
@@ -281,8 +288,17 @@ export function registerPersonalDataTools(
     async (input) => {
       const client = await db.rwPool.connect();
       try {
-        const { tableName, commandTag, objectIdentity, sqls } = buildAlterTableStatements(input);
+        const { tableName, commandTag, objectIdentity, sqls, typeChange } = buildAlterTableStatements(input);
         await client.query("BEGIN");
+        let previousType: string | undefined;
+        if (typeChange) {
+          const typeRes = await client.query(COLUMN_TYPE_LOOKUP_SQL, [tableName, typeChange.columnName]);
+          if (typeRes.rowCount === 0) {
+            throw new Error(`Column "${typeChange.columnName}" does not exist on public.${tableName}.`);
+          }
+          previousType = String(typeRes.rows[0].current_type);
+          assertLosslessTypeChange(tableName, typeChange.columnName, previousType, typeChange.newType);
+        }
         for (const s of sqls) {
           await client.query(s);
         }
@@ -303,7 +319,8 @@ export function registerPersonalDataTools(
           altered: true,
           schema: "public",
           table: tableName,
-          action: input.operation.action
+          action: input.operation.action,
+          ...(typeChange ? { column: typeChange.columnName, previous_type: previousType, new_type: typeChange.newType } : {})
         });
       } catch (err) {
         try {

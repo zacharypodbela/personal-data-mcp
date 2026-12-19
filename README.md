@@ -11,7 +11,7 @@ A thin, domain-agnostic Personal Data MCP server backed by PostgreSQL, with buil
 
 ## MCP Tools (8 total)
 
-- **Schema:** `list_tables`, `describe_table`, `create_table` (requires non-empty `table_comment`, per-column `comment`, and primary key; auto-enables `supa_audit`), `alter_table` (additive/safe ops only: `add_column` with required `comment`, `rename_table`, `rename_column`, `set_table_comment`, `set_column_comment`; blocks `DROP` / `TRUNCATE`)
+- **Schema:** `list_tables`, `describe_table`, `create_table` (requires non-empty `table_comment`, per-column `comment`, and primary key; auto-enables `supa_audit`), `alter_table` (non-destructive ops only: `add_column` with required `comment`, `rename_table`, `rename_column`, `set_table_comment`, `set_column_comment`, `drop_not_null`, `set_not_null`, `set_default`, `drop_default`, `alter_column_type` restricted to lossless type widenings; blocks `DROP TABLE` / `DROP COLUMN` / `TRUNCATE`)
 - **Data:** `query_sql` (read-only role + `BEGIN TRANSACTION READ ONLY` + `statement_timeout` + row cap), `insert_rows`, `update_rows` (requires non-empty `where`), `delete_rows` (requires non-empty `where`)
 
 ## Self-Hosting Setup

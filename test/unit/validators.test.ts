@@ -166,3 +166,252 @@ describe("DML builders (insert/update/delete)", () => {
     expect(() => buildDeleteStatement("bp_readings", {})).toThrow(/non-empty where/i);
   });
 });
+
+import {
+  assertSafeDefaultExpr,
+  isLosslessTypeWidening
+} from "../../src/sql/validators.js";
+
+describe("alter_table nullability and default operations", () => {
+  it("builds drop_not_null", () => {
+    const res = buildAlterTableStatements({
+      table: "bp_readings",
+      operation: { action: "drop_not_null", column_name: "metric_val" }
+    });
+    expect(res.sqls).toEqual(["ALTER TABLE public.bp_readings ALTER COLUMN metric_val DROP NOT NULL"]);
+    expect(res.commandTag).toBe("ALTER TABLE");
+  });
+
+  it("builds set_not_null", () => {
+    const res = buildAlterTableStatements({
+      table: "bp_readings",
+      operation: { action: "set_not_null", column_name: "metric_val" }
+    });
+    expect(res.sqls).toEqual(["ALTER TABLE public.bp_readings ALTER COLUMN metric_val SET NOT NULL"]);
+  });
+
+  it("builds drop_default", () => {
+    const res = buildAlterTableStatements({
+      table: "bp_readings",
+      operation: { action: "drop_default", column_name: "measured_at" }
+    });
+    expect(res.sqls).toEqual(["ALTER TABLE public.bp_readings ALTER COLUMN measured_at DROP DEFAULT"]);
+  });
+
+  it("builds set_default with safe defaults", () => {
+    for (const [d, expected] of [
+      ["now()", "now()"],
+      ["CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"],
+      ["gen_random_uuid()", "gen_random_uuid()"],
+      ["0", "0"],
+      ["'pending'", "'pending'"],
+      ["'{}'::jsonb", "'{}'::jsonb"]
+    ]) {
+      const res = buildAlterTableStatements({
+        table: "bp_readings",
+        operation: { action: "set_default", column_name: "measured_at", default: d }
+      });
+      expect(res.sqls).toEqual([`ALTER TABLE public.bp_readings ALTER COLUMN measured_at SET DEFAULT ${expected}`]);
+    }
+  });
+
+  it("rejects unsafe set_default expressions", () => {
+    for (const d of [
+      "now(); DROP TABLE bp_readings",
+      "1 -- comment",
+      "(SELECT password FROM users)",
+      "random_func()",
+      "'unterminated",
+      "pg_sleep(10)"
+    ]) {
+      expect(() =>
+        buildAlterTableStatements({
+          table: "bp_readings",
+          operation: { action: "set_default", column_name: "measured_at", default: d }
+        })
+      ).toThrow(/default/i);
+      expect(() => assertSafeDefaultExpr(d)).toThrow();
+    }
+  });
+
+  it("rejects unsafe identifiers in new operations", () => {
+    for (const action of ["drop_not_null", "set_not_null", "drop_default"]) {
+      expect(() =>
+        buildAlterTableStatements({ table: "bp_readings", operation: { action, column_name: "x; DROP TABLE y" } })
+      ).toThrow(/identifier/i);
+    }
+    expect(() =>
+      buildAlterTableStatements({ table: "audit", operation: { action: "drop_not_null", column_name: "x" } })
+    ).toThrow(/reserved/i);
+  });
+
+  it("still blocks destructive drop_column / drop_table / truncate", () => {
+    for (const action of ["drop_column", "drop_table", "truncate", "drop_constraint"]) {
+      expect(() => buildAlterTableStatements({ table: "bp_readings", operation: { action } })).toThrow(/blocked/i);
+    }
+  });
+});
+
+describe("alter_table alter_column_type", () => {
+  it("builds the TYPE statement and flags the type change for runtime checking", () => {
+    const res = buildAlterTableStatements({
+      table: "bp_readings",
+      operation: { action: "alter_column_type", column_name: "metric_val", new_type: "BIGINT" }
+    });
+    expect(res.sqls).toEqual(["ALTER TABLE public.bp_readings ALTER COLUMN metric_val TYPE bigint"]);
+    expect(res.typeChange).toEqual({ columnName: "metric_val", newType: "bigint" });
+  });
+
+  it("normalizes requested types", () => {
+    const res = buildAlterTableStatements({
+      table: "bp_readings",
+      operation: { action: "alter_column_type", column_name: "amount", new_type: "NUMERIC(12, 4)" }
+    });
+    expect(res.sqls[0]).toContain("TYPE numeric(12,4)");
+  });
+
+  it("rejects unsupported or unsafe target types", () => {
+    expect(() =>
+      buildAlterTableStatements({
+        table: "bp_readings",
+        operation: { action: "alter_column_type", column_name: "metric_val", new_type: "text; DROP TABLE x" }
+      })
+    ).toThrow();
+    expect(() =>
+      buildAlterTableStatements({
+        table: "bp_readings",
+        operation: { action: "alter_column_type", column_name: "metric_val", new_type: "xml" }
+      })
+    ).toThrow(/Unsupported/);
+    expect(() =>
+      buildAlterTableStatements({
+        table: "bp_readings",
+        operation: { action: "alter_column_type", column_name: "bad col", new_type: "text" }
+      })
+    ).toThrow(/identifier/);
+  });
+
+  it("does not flag typeChange for other operations", () => {
+    const res = buildAlterTableStatements({
+      table: "bp_readings",
+      operation: { action: "drop_default", column_name: "metric_val" }
+    });
+    expect(res.typeChange).toBeUndefined();
+  });
+});
+
+describe("assertLosslessTypeChange", () => {
+  it("throws a descriptive error for lossy changes", async () => {
+    const { assertLosslessTypeChange } = await import("../../src/sql/validators.js");
+    expect(() => assertLosslessTypeChange("t", "c", "numeric", "integer")).toThrow(
+      /from "numeric" to "integer" is not a lossless widening/
+    );
+    expect(() => assertLosslessTypeChange("t", "c", "integer", "bigint")).not.toThrow();
+  });
+});
+
+describe("isLosslessTypeWidening", () => {
+  const allowed: Array<[string, string]> = [
+    // same type / aliases
+    ["integer", "integer"],
+    ["int4", "integer"],
+    ["int", "int4"],
+    ["varchar(50)", "character varying(50)"],
+    ["numeric(8,2)", "decimal(8,2)"],
+    ["timestamp without time zone", "timestamp"],
+    ["timestamptz", "timestamp with time zone"],
+    ["bool", "boolean"],
+    // smallint
+    ["smallint", "integer"],
+    ["int2", "bigint"],
+    ["smallint", "numeric"],
+    ["smallint", "real"],
+    ["smallint", "double precision"],
+    ["smallint", "text"],
+    // integer
+    ["int4", "bigint"],
+    ["integer", "numeric"],
+    ["integer", "double precision"],
+    ["integer", "float8"],
+    ["integer", "text"],
+    // bigint
+    ["bigint", "numeric"],
+    ["int8", "text"],
+    // floats
+    ["real", "double precision"],
+    ["float4", "numeric"],
+    ["real", "text"],
+    ["double precision", "numeric"],
+    ["float8", "text"],
+    // numeric
+    ["numeric(8,2)", "numeric"],
+    ["numeric(8,2)", "numeric(12,4)"],
+    ["numeric(8,2)", "numeric(8,2)"],
+    ["numeric(8,2)", "decimal(10,2)"],
+    ["numeric(10)", "numeric(12,2)"],
+    ["numeric(8,2)", "text"],
+    ["numeric", "text"],
+    // varchar
+    ["varchar(50)", "varchar(100)"],
+    ["varchar(50)", "varchar"],
+    ["character varying(50)", "text"],
+    ["varchar", "text"],
+    // temporal
+    ["date", "timestamp"],
+    ["date", "timestamptz"],
+    ["date", "text"],
+    ["timestamp", "timestamptz"],
+    ["timestamp without time zone", "timestamp with time zone"],
+    ["timestamp", "text"],
+    ["timestamptz", "text"],
+    ["time", "text"],
+    // misc
+    ["boolean", "text"],
+    ["uuid", "text"],
+    ["json", "jsonb"],
+    ["json", "text"],
+    ["jsonb", "text"],
+    // arrays
+    ["integer[]", "bigint[]"],
+    ["varchar(10)[]", "text[]"]
+  ];
+
+  it.each(allowed)("allows %s -> %s", (from, to) => {
+    expect(isLosslessTypeWidening(from, to)).toBe(true);
+  });
+
+  const rejected: Array<[string, string]> = [
+    ["numeric", "integer"],
+    ["numeric(8,2)", "integer"],
+    ["double precision", "integer"],
+    ["real", "integer"],
+    ["timestamptz", "date"],
+    ["timestamp", "date"],
+    ["integer", "real"],
+    ["bigint", "double precision"],
+    ["bigint", "real"],
+    ["bigint", "integer"],
+    ["integer", "smallint"],
+    ["varchar(50)", "varchar(20)"],
+    ["varchar", "varchar(20)"],
+    ["text", "integer"],
+    ["text", "varchar(10)"],
+    ["text", "varchar"],
+    ["numeric", "numeric(8,2)"],
+    ["numeric(8,2)", "numeric(8,1)"],
+    ["numeric(8,2)", "numeric(9,4)"],
+    ["double precision", "real"],
+    ["integer", "numeric(8,2)"],
+    ["bigint", "numeric(10,0)"],
+    ["real", "numeric(10,2)"],
+    ["jsonb", "json"],
+    ["text", "jsonb"],
+    ["integer[]", "integer"],
+    ["bigint[]", "integer[]"],
+    ["integer", "integer[]"]
+  ];
+
+  it.each(rejected)("rejects %s -> %s", (from, to) => {
+    expect(isLosslessTypeWidening(from, to)).toBe(false);
+  });
+});
