@@ -14,6 +14,7 @@ import {
   buildUpdateStatement,
   type WhereFilter
 } from "../sql/validators.js";
+import { advanceOwnedSequences, collectExplicitNonNullColumns } from "../sql/sequences.js";
 
 export interface ToolRuntimeOptions {
   statementTimeoutMs: number;
@@ -338,7 +339,7 @@ export function registerPersonalDataTools(
   // 6. insert_rows
   server.tool(
     "insert_rows",
-    "Insert one or more rows into a public table using parameterized queries. Returns the inserted rows.",
+    "Insert one or more rows into a public table using parameterized queries. If rows supply explicit values for a serial/identity column, the column's owned sequence is advanced forward (never backward) in the same transaction so later inserts without explicit IDs don't collide. Returns the inserted rows.",
     {
       table: z.string().min(1).describe("Target table name in public schema"),
       rows: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of row objects to insert")
@@ -346,11 +347,37 @@ export function registerPersonalDataTools(
     async ({ table, rows }) => {
       try {
         const { sql, params } = buildInsertStatement(table, rows);
-        const res = await db.rwPool.query(sql, params);
-        return jsonResult({
-          inserted_count: res.rowCount ?? res.rows.length,
-          rows: res.rows
-        });
+
+        // Fast path: no explicit non-null values, so every serial/identity
+        // column uses DEFAULT/nextval and no sequence can fall behind.
+        if (collectExplicitNonNullColumns(rows).length === 0) {
+          const res = await db.rwPool.query(sql, params);
+          return jsonResult({
+            inserted_count: res.rowCount ?? res.rows.length,
+            rows: res.rows
+          });
+        }
+
+        const client = await db.rwPool.connect();
+        try {
+          await client.query("BEGIN");
+          const res = await client.query(sql, params);
+          await advanceOwnedSequences(client, table, rows);
+          await client.query("COMMIT");
+          return jsonResult({
+            inserted_count: res.rowCount ?? res.rows.length,
+            rows: res.rows
+          });
+        } catch (err) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            // ignore
+          }
+          throw err;
+        } finally {
+          client.release();
+        }
       } catch (err) {
         return errorResult(err);
       }
