@@ -22,6 +22,7 @@ function makeBaseConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     queryStatementTimeoutMs: 10000,
     queryDefaultRowLimit: 500,
     queryMaxRowLimit: 5000,
+    enableSkills: false,
     ...overrides
   };
 }
@@ -56,6 +57,7 @@ describe("OAuth 2.1 + GitHub single-user flow", () => {
     expect(health.body).toEqual({
       status: "ok",
       database: "ok",
+      skills_enabled: false,
       oauth_github_configured: false
     });
 

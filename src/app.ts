@@ -1,26 +1,54 @@
 import express, { type Express, type Request, type Response } from "express";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import {
-  getOAuthProtectedResourceMetadataUrl,
-  mcpAuthRouter
-} from "@modelcontextprotocol/sdk/server/auth/router.js";
-import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
+import { McpServer, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/server";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { mcpAuthRouter, requireBearerAuth } from "@modelcontextprotocol/server-legacy/auth";
 import type { AppConfig } from "./config.js";
 import type { DatabasePools } from "./db.js";
 import type { GitHubOAuthServerProvider } from "./auth/provider.js";
 import { registerPersonalDataTools } from "./tools/registerTools.js";
+import { createSkillsExtension } from "./skills/extension.js";
+import { registerSkillTools } from "./skills/registerSkillTools.js";
+import { PostgresSkillStore, type SkillStore } from "./skills/store.js";
 
 export interface CreateAppOptions {
   config: AppConfig;
   db: DatabasePools;
   authProvider: GitHubOAuthServerProvider;
+  skillStore?: SkillStore;
 }
 
-export function createApp({ config, db, authProvider }: CreateAppOptions): Express {
+export function createMcpServerInstance(
+  config: AppConfig,
+  db: DatabasePools,
+  skillStore: SkillStore
+): McpServer {
+  const extensions = config.enableSkills ? [createSkillsExtension(skillStore)] : undefined;
+  const server = new McpServer(
+    {
+      name: "personal-data-mcp",
+      version: "0.2.0"
+    },
+    extensions ? { extensions } : undefined
+  );
+
+  registerPersonalDataTools(server, db, {
+    statementTimeoutMs: config.queryStatementTimeoutMs,
+    defaultRowLimit: config.queryDefaultRowLimit,
+    maxRowLimit: config.queryMaxRowLimit
+  });
+
+  if (config.enableSkills) {
+    registerSkillTools(server, skillStore);
+  }
+
+  return server;
+}
+
+export function createApp({ config, db, authProvider, skillStore }: CreateAppOptions): Express {
   const app = express();
   app.set("trust proxy", 1);
 
+  const resolvedSkillStore = skillStore ?? new PostgresSkillStore(db);
   const issuerUrl = new URL(config.publicBaseUrl);
   const resourceServerUrl = new URL("/mcp", issuerUrl);
   const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceServerUrl);
@@ -32,6 +60,7 @@ export function createApp({ config, db, authProvider }: CreateAppOptions): Expre
       res.status(200).json({
         status: "ok",
         database: "ok",
+        skills_enabled: config.enableSkills,
         oauth_github_configured: Boolean(
           config.githubClientId && config.githubClientSecret && config.allowedGithubUserId
         )
@@ -76,18 +105,8 @@ export function createApp({ config, db, authProvider }: CreateAppOptions): Expre
 
   // Stateless Streamable HTTP MCP endpoint
   app.post("/mcp", bearerAuth, express.json({ limit: "2mb" }), async (req: Request, res: Response) => {
-    const server = new McpServer({
-      name: "personal-data-mcp",
-      version: "0.1.0"
-    });
-
-    registerPersonalDataTools(server, db, {
-      statementTimeoutMs: config.queryStatementTimeoutMs,
-      defaultRowLimit: config.queryDefaultRowLimit,
-      maxRowLimit: config.queryMaxRowLimit
-    });
-
-    const transport = new StreamableHTTPServerTransport({
+    const server = createMcpServerInstance(config, db, resolvedSkillStore);
+    const transport = new NodeStreamableHTTPServerTransport({
       sessionIdGenerator: undefined
     });
 

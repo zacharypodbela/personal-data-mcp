@@ -1,13 +1,17 @@
 import type { Request, Response } from "express";
-import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
-import type { AuthorizationParams, OAuthServerProvider } from "@modelcontextprotocol/sdk/server/auth/provider.js";
-import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type {
   OAuthClientInformationFull,
   OAuthTokenRevocationRequest,
   OAuthTokens
-} from "@modelcontextprotocol/sdk/shared/auth.js";
-import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+} from "@modelcontextprotocol/server";
+import {
+  InvalidGrantError,
+  InvalidTokenError,
+  type AuthInfo,
+  type AuthorizationParams,
+  type OAuthRegisteredClientsStore,
+  type OAuthServerProvider
+} from "@modelcontextprotocol/server-legacy/auth";
 import { hashSecret, randomToken, type OAuthStore } from "./store.js";
 
 export interface GitHubUser {

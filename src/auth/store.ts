@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type pg from "pg";
-import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type { OAuthClientInformationFull } from "@modelcontextprotocol/server";
 
 export interface PendingAuthorization {
   stateId: string;

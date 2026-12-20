@@ -9,6 +9,7 @@ primary_region = "iad"
   PORT = "8080"
   PG_POOL_MAX_RW = "4"
   PG_POOL_MAX_RO = "3"
+  ENABLE_SKILLS = "true"
 
 [http_service]
   internal_port = 8080

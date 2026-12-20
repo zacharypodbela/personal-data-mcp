@@ -12,6 +12,7 @@ export interface AppConfig {
   queryStatementTimeoutMs: number;
   queryDefaultRowLimit: number;
   queryMaxRowLimit: number;
+  enableSkills: boolean;
 }
 
 function parseIntEnv(name: string, fallback: number, min: number, max: number): number {
@@ -22,6 +23,14 @@ function parseIntEnv(name: string, fallback: number, min: number, max: number): 
     throw new Error(`Invalid integer for ${name}: ${raw} (expected ${min}..${max})`);
   }
   return parsed;
+}
+
+export function parseBoolEnv(raw: string | undefined, fallback = false): boolean {
+  if (!raw || raw.trim() === "") return fallback;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1") return true;
+  if (normalized === "false" || normalized === "0") return false;
+  throw new Error(`Invalid boolean value: ${raw} (expected true/false or 1/0)`);
 }
 
 export function loadConfig(): AppConfig {
@@ -53,6 +62,7 @@ export function loadConfig(): AppConfig {
     pgPoolMaxRo: parseIntEnv("PG_POOL_MAX_RO", 3, 1, 50),
     queryStatementTimeoutMs: parseIntEnv("QUERY_STATEMENT_TIMEOUT_MS", 10000, 500, 60000),
     queryDefaultRowLimit: parseIntEnv("QUERY_DEFAULT_ROW_LIMIT", 500, 1, 5000),
-    queryMaxRowLimit: parseIntEnv("QUERY_MAX_ROW_LIMIT", 5000, 1, 10000)
+    queryMaxRowLimit: parseIntEnv("QUERY_MAX_ROW_LIMIT", 5000, 1, 10000),
+    enableSkills: parseBoolEnv(process.env.ENABLE_SKILLS, false)
   };
 }

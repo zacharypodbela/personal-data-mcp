@@ -1,4 +1,4 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { DatabasePools } from "../db.js";
 import {
@@ -62,10 +62,13 @@ export function registerPersonalDataTools(
   options: ToolRuntimeOptions
 ): void {
   // 1. list_tables
-  server.tool(
+  server.registerTool(
     "list_tables",
-    "List all tables in the public and audit schemas along with their native Postgres table comments (COMMENT ON TABLE). Use this first to discover existing trackers and audit tables.",
-    {},
+    {
+      description:
+        "List all tables in the public and audit schemas along with their native Postgres table comments (COMMENT ON TABLE). Use this first to discover existing trackers and audit tables.",
+      inputSchema: z.object({})
+    },
     async () => {
       try {
         const res = await db.roPool.query<{
@@ -95,12 +98,15 @@ export function registerPersonalDataTools(
   );
 
   // 2. describe_table
-  server.tool(
+  server.registerTool(
     "describe_table",
-    "Inspect a table's full schema: table comment, columns (name, data type, nullability, default, primary key, column comment), primary key, and indexes. Allowed schemas: public (default) and audit.",
     {
-      table: z.string().min(1).describe("Table name (without schema prefix)"),
-      schema: z.enum(["public", "audit"]).optional().default("public").describe("Schema name: 'public' (default) or 'audit'")
+      description:
+        "Inspect a table's full schema: table comment, columns (name, data type, nullability, default, primary key, column comment), primary key, and indexes. Allowed schemas: public (default) and audit.",
+      inputSchema: z.object({
+        table: z.string().min(1).describe("Table name (without schema prefix)"),
+        schema: z.enum(["public", "audit"]).optional().default("public").describe("Schema name: 'public' (default) or 'audit'")
+      })
     },
     async ({ table, schema }) => {
       try {
@@ -177,19 +183,22 @@ export function registerPersonalDataTools(
   );
 
   // 3. query_sql
-  server.tool(
+  server.registerTool(
     "query_sql",
-    "Run a read-only SQL query against the personal database (public and audit schemas). Enforced at the Postgres layer with a SELECT-only role, BEGIN TRANSACTION READ ONLY, and statement_timeout.",
     {
-      sql: z.string().trim().min(1).describe("Read-only PostgreSQL SELECT/WITH query"),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(options.maxRowLimit)
-        .optional()
-        .default(options.defaultRowLimit)
-        .describe(`Maximum number of rows to return (default ${options.defaultRowLimit}, max ${options.maxRowLimit})`)
+      description:
+        "Run a read-only SQL query against the personal database (public and audit schemas). Enforced at the Postgres layer with a SELECT-only role, BEGIN TRANSACTION READ ONLY, and statement_timeout.",
+      inputSchema: z.object({
+        sql: z.string().trim().min(1).describe("Read-only PostgreSQL SELECT/WITH query"),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(options.maxRowLimit)
+          .optional()
+          .default(options.defaultRowLimit)
+          .describe(`Maximum number of rows to return (default ${options.defaultRowLimit}, max ${options.maxRowLimit})`)
+      })
     },
     async ({ sql, limit }) => {
       const client = await db.roPool.connect();
@@ -222,14 +231,17 @@ export function registerPersonalDataTools(
   );
 
   // 4. create_table
-  server.tool(
+  server.registerTool(
     "create_table",
-    "Create a new table in the public schema with required table_comment and per-column comments (stored as native Postgres COMMENT ON), a required primary key, and automatic supa_audit row tracking.",
     {
-      table: z.string().min(1).describe("New table name in snake_case (created in public schema)"),
-      table_comment: z.string().trim().min(1).describe("Required description of the table's purpose and conventions"),
-      columns: z.array(ColumnDefinitionSchema).min(1).describe("Column definitions; every column requires a non-empty comment"),
-      primary_key_columns: z.array(z.string().min(1)).optional().describe("Optional composite primary key column names (otherwise set primary_key: true on a column)")
+      description:
+        "Create a new table in the public schema with required table_comment and per-column comments (stored as native Postgres COMMENT ON), a required primary key, and automatic supa_audit row tracking.",
+      inputSchema: z.object({
+        table: z.string().min(1).describe("New table name in snake_case (created in public schema)"),
+        table_comment: z.string().trim().min(1).describe("Required description of the table's purpose and conventions"),
+        columns: z.array(ColumnDefinitionSchema).min(1).describe("Column definitions; every column requires a non-empty comment"),
+        primary_key_columns: z.array(z.string().min(1)).optional().describe("Optional composite primary key column names (otherwise set primary_key: true on a column)")
+      })
     },
     async (input) => {
       const client = await db.rwPool.connect();
@@ -274,17 +286,20 @@ export function registerPersonalDataTools(
   );
 
   // 5. alter_table
-  server.tool(
+  server.registerTool(
     "alter_table",
-    "Apply non-destructive schema changes to a public table. Supported operations (operation.action): " +
-      "add_column (requires non-empty comment), rename_table, rename_column, set_table_comment, set_column_comment, " +
-      "drop_not_null (make a column nullable), set_not_null (fails if any existing row is NULL), " +
-      "set_default (default must be a safe literal or now()/CURRENT_TIMESTAMP/CURRENT_DATE/gen_random_uuid()/etc.), drop_default, " +
-      "alter_column_type (lossless widenings only, e.g. integer -> bigint/numeric/double precision/text, numeric(p,s) -> wider numeric or unbounded numeric, varchar(n) -> varchar(m>=n)/text, date -> timestamp/timestamptz; narrowing or lossy casts such as numeric -> integer, integer -> real, timestamptz -> date are rejected). " +
-      "Destructive operations (DROP TABLE, DROP COLUMN, TRUNCATE) are blocked.",
     {
-      table: z.string().min(1).describe("Target table name in public schema"),
-      operation: AlterTableOperationSchema.describe("Safe alter operation to perform")
+      description:
+        "Apply non-destructive schema changes to a public table. Supported operations (operation.action): " +
+        "add_column (requires non-empty comment), rename_table, rename_column, set_table_comment, set_column_comment, " +
+        "drop_not_null (make a column nullable), set_not_null (fails if any existing row is NULL), " +
+        "set_default (default must be a safe literal or now()/CURRENT_TIMESTAMP/CURRENT_DATE/gen_random_uuid()/etc.), drop_default, " +
+        "alter_column_type (lossless widenings only, e.g. integer -> bigint/numeric/double precision/text, numeric(p,s) -> wider numeric or unbounded numeric, varchar(n) -> varchar(m>=n)/text, date -> timestamp/timestamptz; narrowing or lossy casts such as numeric -> integer, integer -> real, timestamptz -> date are rejected). " +
+        "Destructive operations (DROP TABLE, DROP COLUMN, TRUNCATE) are blocked.",
+      inputSchema: z.object({
+        table: z.string().min(1).describe("Target table name in public schema"),
+        operation: AlterTableOperationSchema.describe("Safe alter operation to perform")
+      })
     },
     async (input) => {
       const client = await db.rwPool.connect();
@@ -337,12 +352,15 @@ export function registerPersonalDataTools(
   );
 
   // 6. insert_rows
-  server.tool(
+  server.registerTool(
     "insert_rows",
-    "Insert one or more rows into a public table using parameterized queries. If rows supply explicit values for a serial/identity column, the column's owned sequence is advanced forward (never backward) in the same transaction so later inserts without explicit IDs don't collide. Returns the inserted rows.",
     {
-      table: z.string().min(1).describe("Target table name in public schema"),
-      rows: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of row objects to insert")
+      description:
+        "Insert one or more rows into a public table using parameterized queries. If rows supply explicit values for a serial/identity column, the column's owned sequence is advanced forward (never backward) in the same transaction so later inserts without explicit IDs don't collide. Returns the inserted rows.",
+      inputSchema: z.object({
+        table: z.string().min(1).describe("Target table name in public schema"),
+        rows: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of row objects to insert")
+      })
     },
     async ({ table, rows }) => {
       try {
@@ -385,15 +403,18 @@ export function registerPersonalDataTools(
   );
 
   // 7. update_rows
-  server.tool(
+  server.registerTool(
     "update_rows",
-    "Update rows in a public table matching a required non-empty where filter using parameterized queries. Returns the updated rows.",
     {
-      table: z.string().min(1).describe("Target table name in public schema"),
-      set: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
-        message: "set must contain at least one column"
-      }).describe("Columns and new values to set"),
-      where: WhereFilterSchema.describe("Required non-empty filter (column -> value or { eq, neq, gt, gte, lt, lte, like, ilike, in, is_null })")
+      description:
+        "Update rows in a public table matching a required non-empty where filter using parameterized queries. Returns the updated rows.",
+      inputSchema: z.object({
+        table: z.string().min(1).describe("Target table name in public schema"),
+        set: z.record(z.string(), z.unknown()).refine((obj) => Object.keys(obj).length > 0, {
+          message: "set must contain at least one column"
+        }).describe("Columns and new values to set"),
+        where: WhereFilterSchema.describe("Required non-empty filter (column -> value or { eq, neq, gt, gte, lt, lte, like, ilike, in, is_null })")
+      })
     },
     async ({ table, set, where }) => {
       try {
@@ -410,12 +431,15 @@ export function registerPersonalDataTools(
   );
 
   // 8. delete_rows
-  server.tool(
+  server.registerTool(
     "delete_rows",
-    "Delete rows from a public table matching a required non-empty where filter using parameterized queries. Deleted rows are captured in audit.record_version. Returns the deleted rows.",
     {
-      table: z.string().min(1).describe("Target table name in public schema"),
-      where: WhereFilterSchema.describe("Required non-empty filter (column -> value or { eq, neq, gt, gte, lt, lte, like, ilike, in, is_null })")
+      description:
+        "Delete rows from a public table matching a required non-empty where filter using parameterized queries. Deleted rows are captured in audit.record_version. Returns the deleted rows.",
+      inputSchema: z.object({
+        table: z.string().min(1).describe("Target table name in public schema"),
+        where: WhereFilterSchema.describe("Required non-empty filter (column -> value or { eq, neq, gt, gte, lt, lte, like, ilike, in, is_null })")
+      })
     },
     async ({ table, where }) => {
       try {
