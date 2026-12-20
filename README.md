@@ -1,6 +1,17 @@
 # personal-data-mcp
 
-A thin, domain-agnostic Personal Data MCP server backed by PostgreSQL, with built-in OAuth 2.1 (PKCE + Dynamic Client Registration), single-owner GitHub OAuth login, automatic row + DDL audit history via `supabase/supa_audit`, and an optional Agent Skills add-on (SEP-2640 + tool fallback).
+## Overview
+
+An agent-first, harness-agnostic approach to managing your personal data: A single generic Postgres database with schema editing, read, and write tools exposed directly over MCP. Agents can manipulate and leverage this data during voice or text chat. When I need a UI, I have Claude generate MCP-connected Artifacts on the fly.
+
+Since switching to this setup I've deleted all my single-purpose personal tracker apps. Workouts, Health tracking, Movie ratings, Home inventory management, Personal accounting, etc. all live inside my database.
+
+Design principles:
+
+- Generic tools allow for any use case
+- Metadata is stored in Postgres-native comments enabling agents to easily understand how to interact with your data without the need for external skills or documentation
+- Immutable append-only Audit log of every write allows your agents to delete data and change schema without fear of data loss
+- Serverless architecture keeps the cost of the thin MCP server low
 
 ## Architecture
 
