@@ -1,6 +1,4 @@
-# personal-data-mcp
-
-## Overview
+# Personal Data MCP
 
 An agent-first, harness-agnostic approach to managing your personal data: A single generic Postgres database with schema editing, read, and write tools exposed directly over MCP. Agents can manipulate and leverage this data during voice or text chat. When I need a UI, I have Claude generate MCP-connected Artifacts on the fly.
 
