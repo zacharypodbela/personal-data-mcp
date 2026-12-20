@@ -11,12 +11,28 @@ Design principles:
 - Immutable append-only Audit log of every write allows your agents to delete data and change schema without fear of data loss
 - Serverless architecture keeps the cost of the thin MCP server low
 
-## Architecture
+In this repo I use Github OAuth for authentication, Fly.io for hosting, and Node for my thin MCP Server, but you can easily have your agent fork this to use different underlying technologies. I've made it public mainly to share the architecture and concept. (The code itself is not really very interesting or hard to generate.)
 
-- **Runtime:** TypeScript on Node 22
-- **MCP SDK & Transport:** `@modelcontextprotocol/server` v2 + `@modelcontextprotocol/node` `NodeStreamableHTTPServerTransport` in stateless mode (`sessionIdGenerator: undefined`) so scale-to-zero never drops sessions.
-- **Auth:** `@modelcontextprotocol/server-legacy/auth` `mcpAuthRouter` on Express, backed by a private `_mcp_auth` Postgres schema (protected by Row Level Security from the read-only role) and gated by a GitHub OAuth App allowlisted to a single numeric GitHub user ID (`ALLOWED_GITHUB_USER_ID`).
-- **Database:** Real PostgreSQL tables per domain in `public`, native `COMMENT ON TABLE` / `COMMENT ON COLUMN` metadata, and immutable `audit.record_version` + `audit.ddl_log` history. Idempotent migrations run automatically on server startup.
+## Quick Start
+
+1. Copy `.env.example` to `.env` and configure:
+   - `DATABASE_URL` (app role owning `public` and `_mcp_auth`)
+   - `DATABASE_READONLY_URL` (read-only role with `SELECT` on `public` and `audit`, no access to `_mcp_auth`)
+   - `PUBLIC_BASE_URL` (e.g. `https://your-app.fly.dev`)
+   - `ALLOWED_GITHUB_USER_ID` (your numeric GitHub ID: `gh api user --jq .id`)
+   - `OAUTH_SIGNING_SECRET` (random >=32-byte hex string)
+2. Create a GitHub OAuth App (**GitHub -> Settings -> Developer settings -> OAuth Apps -> New OAuth App**):
+   - **Homepage URL:** `${PUBLIC_BASE_URL}`
+   - **Authorization callback URL:** `${PUBLIC_BASE_URL}/auth/github/callback`
+   - Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in your environment / Fly secrets.
+3. Build and run tests:
+   ```bash
+   npm run build
+   ```
+4. Start the server (migrations run automatically on startup):
+   ```bash
+   npm start
+   ```
 
 ## Core MCP Tools (8 total)
 
@@ -32,27 +48,3 @@ Set `ENABLE_SKILLS=true` to opt in:
 - **Native SEP-2640 (`io.modelcontextprotocol/skills`):** Attaches SDK v2's `SkillsExtension` serving `skills/list`, `skills/get`, and `resources/read` (`skill://<name>/SKILL.md`) with verified SHA-256 digests.
 - **5 MCP tools (13 total when enabled):** `list_skills` (progressive disclosure), `get_skill`, `insert_skill`, `update_skill`, `delete_skill` (hard delete; deleted rows remain in `audit.record_version` and can be inspected via `query_sql` and restored with `insert_skill`).
 - **Schema isolation:** `list_tables`, `describe_table`, and all data write tools only target `public`/`audit`; `query_sql` is the single read-only overlap vector for inspecting `skills.skills` and `audit.record_version`.
-
-## Self-Hosting Setup
-
-1. Copy `.env.example` to `.env` and configure:
-   - `DATABASE_URL` (app role owning `public` and `_mcp_auth`)
-   - `DATABASE_READONLY_URL` (read-only role with `SELECT` on `public` and `audit`, no access to `_mcp_auth`)
-   - `PUBLIC_BASE_URL` (e.g. `https://your-app.fly.dev`)
-   - `ALLOWED_GITHUB_USER_ID` (your numeric GitHub ID: `gh api user --jq .id`)
-   - `OAUTH_SIGNING_SECRET` (random >=32-byte hex string)
-   - `ENABLE_SKILLS` *(optional, default `false`)* — set to `true` to enable the Agent Skills add-on (note: the committed `fly.toml` sets `ENABLE_SKILLS = "true"` for the author's deployment; remove or set to `"false"` if you don't want skills).
-2. Create a GitHub OAuth App (**GitHub -> Settings -> Developer settings -> OAuth Apps -> New OAuth App**):
-   - **Homepage URL:** `${PUBLIC_BASE_URL}`
-   - **Authorization callback URL:** `${PUBLIC_BASE_URL}/auth/github/callback`
-   - Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in your environment / Fly secrets.
-3. Build and run tests:
-   ```bash
-   npm ci
-   npm run build
-   npm test
-   ```
-4. Start the server (idempotent migrations run automatically on startup, or run `npm run migrate` manually):
-   ```bash
-   npm start
-   ```
