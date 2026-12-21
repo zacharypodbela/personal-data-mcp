@@ -3,20 +3,56 @@ import { skillEntry } from "@modelcontextprotocol/server/ext/skills";
 import { z } from "zod";
 import { renderSkillMarkdown, skillUri } from "./render.js";
 import type { SkillStore } from "./store.js";
+import { errorResult, jsonResult } from "../tools/results.js";
 
-function jsonResult(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }]
-  };
-}
+/**
+ * Output schemas (outputSchema) for the Agent Skills tools. Timestamps are ISO-8601 strings
+ * (pg returns Date objects, which are JSON-normalized before being returned).
+ */
 
-function errorResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify({ error: message }, null, 2) }],
-    isError: true
-  };
-}
+const IsoTimestampSchema = z
+  .string()
+  .describe("ISO-8601 timestamp with milliseconds in UTC, e.g. '2026-12-20T19:16:00.000Z'");
+
+const SkillDetailShape = {
+  name: z.string().describe("Skill slug"),
+  description: z.string().describe("Short description of when to use this skill"),
+  frontmatter_extra: z
+    .record(z.string(), z.unknown())
+    .describe("Additional Agent Skills YAML frontmatter keys (empty object if none)"),
+  body: z.string().describe("Markdown body of the skill (without YAML frontmatter)"),
+  skill_md: z.string().describe("Canonical rendered SKILL.md (YAML frontmatter + body), identical to SEP-2640 resources/read"),
+  uri: z.string().describe("SEP-2640 skill URI: skill://<name>/SKILL.md"),
+  created_at: IsoTimestampSchema.describe("When the skill was created (ISO-8601 UTC)"),
+  updated_at: IsoTimestampSchema.describe("When the skill was last updated (ISO-8601 UTC)")
+};
+
+export const ListSkillsOutputSchema = z.object({
+  skills: z
+    .array(
+      z.object({
+        name: z.string().describe("Skill slug"),
+        description: z.string().describe("Short description of when to use this skill"),
+        uri: z.string().describe("SEP-2640 skill URI: skill://<name>/SKILL.md"),
+        updated_at: IsoTimestampSchema.describe("When the skill was last updated (ISO-8601 UTC)")
+      })
+    )
+    .describe("All skills ordered by name, without bodies (progressive disclosure)")
+});
+
+export const GetSkillOutputSchema = z.object(SkillDetailShape);
+export const InsertSkillOutputSchema = z
+  .object(SkillDetailShape)
+  .describe("The newly created skill");
+export const UpdateSkillOutputSchema = z
+  .object(SkillDetailShape)
+  .describe("The skill after the update");
+
+export const DeleteSkillOutputSchema = z.object({
+  deleted: z.literal(true).describe("Always true on success"),
+  name: z.string().describe("Slug of the deleted skill"),
+  uri: z.string().describe("SEP-2640 skill URI of the deleted skill: skill://<name>/SKILL.md")
+});
 
 export function registerSkillTools(server: McpServer, store: SkillStore): void {
   // 1. list_skills
@@ -25,7 +61,8 @@ export function registerSkillTools(server: McpServer, store: SkillStore): void {
     {
       description:
         "List all Agent Skills (progressive disclosure: name, description, uri, updated_at, omitting body). Use get_skill to read a skill's full instructions.",
-      inputSchema: z.object({})
+      inputSchema: z.object({}),
+      outputSchema: ListSkillsOutputSchema
     },
     async () => {
       try {
@@ -52,7 +89,8 @@ export function registerSkillTools(server: McpServer, store: SkillStore): void {
         "Fetch a single Agent Skill by name, including its full Markdown body, frontmatter_extra, rendered SKILL.md, and skill:// URI.",
       inputSchema: z.object({
         name: z.string().min(1).describe("Skill slug (e.g. 'book-haircut')")
-      })
+      }),
+      outputSchema: GetSkillOutputSchema
     },
     async ({ name }) => {
       try {
@@ -98,7 +136,8 @@ export function registerSkillTools(server: McpServer, store: SkillStore): void {
           .record(z.string(), z.unknown())
           .optional()
           .describe("Optional additional Agent Skills YAML frontmatter keys (e.g. license, compatibility, metadata, allowed-tools)")
-      })
+      }),
+      outputSchema: InsertSkillOutputSchema
     },
     async ({ name, description, body, frontmatter_extra }) => {
       try {
@@ -137,7 +176,8 @@ export function registerSkillTools(server: McpServer, store: SkillStore): void {
           .record(z.string(), z.unknown())
           .optional()
           .describe("Replacement frontmatter_extra JSON object")
-      })
+      }),
+      outputSchema: UpdateSkillOutputSchema
     },
     async ({ name, description, body, frontmatter_extra }) => {
       try {
@@ -188,7 +228,8 @@ export function registerSkillTools(server: McpServer, store: SkillStore): void {
         "Hard-delete an Agent Skill from skills.skills. The deleted row is preserved in audit.record_version (old_record) and can be inspected via query_sql and restored via insert_skill.",
       inputSchema: z.object({
         name: z.string().min(1).describe("Skill slug to delete")
-      })
+      }),
+      outputSchema: DeleteSkillOutputSchema
     },
     async ({ name }) => {
       try {

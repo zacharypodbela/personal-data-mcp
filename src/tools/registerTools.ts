@@ -15,6 +15,7 @@ import {
   type WhereFilter
 } from "../sql/validators.js";
 import { advanceOwnedSequences, collectExplicitNonNullColumns } from "../sql/sequences.js";
+import { errorResult, jsonResult } from "./results.js";
 
 export interface ToolRuntimeOptions {
   statementTimeoutMs: number;
@@ -42,19 +43,111 @@ const WhereFilterSchema = z.record(
   message: "where filter must be non-empty"
 });
 
-function jsonResult(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }]
-  };
-}
+/**
+ * Output schemas (outputSchema) for the core tools. These describe the exact JSON shape of
+ * each successful result's structuredContent, so MCP clients and code mode can generate types.
+ * Row values coming from pg are JSON-normalized (timestamps become ISO-8601 strings).
+ */
 
-function errorResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
-  return {
-    isError: true as const,
-    content: [{ type: "text" as const, text: JSON.stringify({ error: message }, null, 2) }]
-  };
-}
+const RowSchema = z
+  .record(z.string(), z.unknown())
+  .describe("A database row keyed by column name. Values are JSON values: timestamps/dates are ISO-8601 strings, numeric/bigint may be strings, jsonb columns are nested JSON.");
+
+export const ListTablesOutputSchema = z.object({
+  tables: z
+    .array(
+      z.object({
+        schema: z.string().describe("Schema name: 'public' or 'audit'"),
+        table: z.string().describe("Table name"),
+        comment: z.string().nullable().describe("Native Postgres table comment (COMMENT ON TABLE), or null if none"),
+        estimated_rows: z
+          .union([z.number(), z.string()])
+          .describe("Planner's estimated row count (pg_class.reltuples); a bigint, returned as a string by node-postgres")
+      })
+    )
+    .describe("Tables in the public and audit schemas, public first, then alphabetical")
+});
+
+export const DescribeTableOutputSchema = z.object({
+  schema: z.enum(["public", "audit"]).describe("Schema the table lives in"),
+  table: z.string().describe("Table name"),
+  table_comment: z.string().nullable().describe("Native Postgres table comment, or null if none"),
+  primary_key: z.array(z.string()).describe("Primary key column names (empty if the table has no primary key)"),
+  columns: z
+    .array(
+      z.object({
+        name: z.string().describe("Column name"),
+        data_type: z.string().describe("Postgres data type as formatted by format_type, e.g. 'integer', 'text', 'timestamp with time zone'"),
+        nullable: z.boolean().describe("True if the column accepts NULL"),
+        default_value: z.string().nullable().describe("Column default expression, or null if none"),
+        is_primary_key: z.boolean().describe("True if the column is part of the primary key"),
+        comment: z.string().nullable().describe("Native Postgres column comment, or null if none")
+      })
+    )
+    .describe("Columns in ordinal order"),
+  indexes: z
+    .array(
+      z.object({
+        indexname: z.string().describe("Index name"),
+        indexdef: z.string().describe("Index definition (CREATE INDEX statement)")
+      })
+    )
+    .describe("Indexes on the table")
+});
+
+export const QuerySqlOutputSchema = z.object({
+  row_count: z.number().int().describe("Number of rows returned (after applying limit)"),
+  truncated: z.boolean().describe("True if the query produced more rows than limit and the result was cut off"),
+  columns: z.array(z.string()).describe("Result column names in order"),
+  rows: z.array(RowSchema).describe("Result rows")
+});
+
+export const CreateTableOutputSchema = z.object({
+  created: z.literal(true).describe("Always true on success"),
+  schema: z.literal("public").describe("Schema the table was created in"),
+  table: z.string().describe("Name of the created table"),
+  audit_tracking_enabled: z.literal(true).describe("Always true: supa_audit row tracking is enabled on every created table")
+});
+
+export const AlterTableOutputSchema = z.object({
+  altered: z.literal(true).describe("Always true on success"),
+  schema: z.literal("public").describe("Schema of the altered table"),
+  table: z
+    .string()
+    .describe("Table name after the operation (the new name when action is rename_table)"),
+  action: z
+    .enum([
+      "add_column",
+      "rename_table",
+      "rename_column",
+      "set_table_comment",
+      "set_column_comment",
+      "drop_not_null",
+      "set_not_null",
+      "set_default",
+      "drop_default",
+      "alter_column_type"
+    ])
+    .describe("The alter operation that was applied"),
+  column: z.string().optional().describe("Only present for alter_column_type: the column whose type changed"),
+  previous_type: z.string().optional().describe("Only present for alter_column_type: the column's type before the change"),
+  new_type: z.string().optional().describe("Only present for alter_column_type: the column's type after the change")
+});
+
+export const InsertRowsOutputSchema = z.object({
+  inserted_count: z.number().int().describe("Number of rows inserted"),
+  rows: z.array(RowSchema).describe("The inserted rows (RETURNING *)")
+});
+
+export const UpdateRowsOutputSchema = z.object({
+  updated_count: z.number().int().describe("Number of rows updated"),
+  rows: z.array(RowSchema).describe("The updated rows (RETURNING *)")
+});
+
+export const DeleteRowsOutputSchema = z.object({
+  deleted_count: z.number().int().describe("Number of rows deleted"),
+  rows: z.array(RowSchema).describe("The deleted rows (RETURNING *), also preserved in audit.record_version")
+});
 
 export function registerPersonalDataTools(
   server: McpServer,
@@ -67,7 +160,8 @@ export function registerPersonalDataTools(
     {
       description:
         "List all tables in the public and audit schemas along with their native Postgres table comments (COMMENT ON TABLE). Use this first to discover existing trackers and audit tables.",
-      inputSchema: z.object({})
+      inputSchema: z.object({}),
+      outputSchema: ListTablesOutputSchema
     },
     async () => {
       try {
@@ -106,7 +200,8 @@ export function registerPersonalDataTools(
       inputSchema: z.object({
         table: z.string().min(1).describe("Table name (without schema prefix)"),
         schema: z.enum(["public", "audit"]).optional().default("public").describe("Schema name: 'public' (default) or 'audit'")
-      })
+      }),
+      outputSchema: DescribeTableOutputSchema
     },
     async ({ table, schema }) => {
       try {
@@ -198,7 +293,8 @@ export function registerPersonalDataTools(
           .optional()
           .default(options.defaultRowLimit)
           .describe(`Maximum number of rows to return (default ${options.defaultRowLimit}, max ${options.maxRowLimit})`)
-      })
+      }),
+      outputSchema: QuerySqlOutputSchema
     },
     async ({ sql, limit }) => {
       const client = await db.roPool.connect();
@@ -241,7 +337,8 @@ export function registerPersonalDataTools(
         table_comment: z.string().trim().min(1).describe("Required description of the table's purpose and conventions"),
         columns: z.array(ColumnDefinitionSchema).min(1).describe("Column definitions; every column requires a non-empty comment"),
         primary_key_columns: z.array(z.string().min(1)).optional().describe("Optional composite primary key column names (otherwise set primary_key: true on a column)")
-      })
+      }),
+      outputSchema: CreateTableOutputSchema
     },
     async (input) => {
       const client = await db.rwPool.connect();
@@ -299,7 +396,8 @@ export function registerPersonalDataTools(
       inputSchema: z.object({
         table: z.string().min(1).describe("Target table name in public schema"),
         operation: AlterTableOperationSchema.describe("Safe alter operation to perform")
-      })
+      }),
+      outputSchema: AlterTableOutputSchema
     },
     async (input) => {
       const client = await db.rwPool.connect();
@@ -360,7 +458,8 @@ export function registerPersonalDataTools(
       inputSchema: z.object({
         table: z.string().min(1).describe("Target table name in public schema"),
         rows: z.array(z.record(z.string(), z.unknown())).min(1).describe("Array of row objects to insert")
-      })
+      }),
+      outputSchema: InsertRowsOutputSchema
     },
     async ({ table, rows }) => {
       try {
@@ -414,7 +513,8 @@ export function registerPersonalDataTools(
           message: "set must contain at least one column"
         }).describe("Columns and new values to set"),
         where: WhereFilterSchema.describe("Required non-empty filter (column -> value or { eq, neq, gt, gte, lt, lte, like, ilike, in, is_null })")
-      })
+      }),
+      outputSchema: UpdateRowsOutputSchema
     },
     async ({ table, set, where }) => {
       try {
@@ -439,7 +539,8 @@ export function registerPersonalDataTools(
       inputSchema: z.object({
         table: z.string().min(1).describe("Target table name in public schema"),
         where: WhereFilterSchema.describe("Required non-empty filter (column -> value or { eq, neq, gt, gte, lt, lte, like, ilike, in, is_null })")
-      })
+      }),
+      outputSchema: DeleteRowsOutputSchema
     },
     async ({ table, where }) => {
       try {
