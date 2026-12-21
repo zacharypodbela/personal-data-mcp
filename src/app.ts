@@ -1,6 +1,6 @@
 import express, { type Express, type Request, type Response } from "express";
-import { McpServer, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/server";
-import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { McpServer, createMcpHandler, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/server";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import { mcpAuthRouter, requireBearerAuth } from "@modelcontextprotocol/server-legacy/auth";
 import type { AppConfig } from "./config.js";
 import type { DatabasePools } from "./db.js";
@@ -103,21 +103,18 @@ export function createApp({ config, db, authProvider, skillStore }: CreateAppOpt
     resourceMetadataUrl
   });
 
-  // Stateless Streamable HTTP MCP endpoint
+  // Streamable HTTP MCP endpoint. createMcpHandler serves MCP revision
+  // 2026-07-28 (per-request, including server/discover, which Claude needs to
+  // find the Skills extension) and falls back to stateless 2025-era serving
+  // (initialize handshake) for older clients. Both eras share one factory.
+  const mcpHandler = createMcpHandler(() =>
+    createMcpServerInstance(config, db, resolvedSkillStore)
+  );
+  const nodeMcpHandler = toNodeHandler(mcpHandler);
+
   app.post("/mcp", bearerAuth, express.json({ limit: "2mb" }), async (req: Request, res: Response) => {
-    const server = createMcpServerInstance(config, db, resolvedSkillStore);
-    const transport = new NodeStreamableHTTPServerTransport({
-      sessionIdGenerator: undefined
-    });
-
-    res.on("close", () => {
-      void transport.close();
-      void server.close();
-    });
-
     try {
-      await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+      await nodeMcpHandler(req, res, req.body);
     } catch (err) {
       if (!res.headersSent) {
         const message = err instanceof Error ? err.message : "Internal MCP server error";
