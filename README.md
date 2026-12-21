@@ -41,6 +41,8 @@ In this repo I use Github OAuth for authentication, Fly.io for hosting, and Node
 
 ## Optional Add-On: Agent Skills (`ENABLE_SKILLS`)
 
+In addition to wanting my data available across all my agents using different harnesses, I also wanted my skills to be available globally. This is definitely bad seperation of concerns as this is an entirely different problem to solve with needs that may evolve in a completely different direction, but when I thought about how I would solve this today, it was also with a Postgres db to hold the skills, an MCP server allowing agents to read and write the db, and an audit log to capture changes if I need to revert them. So I extended the project to include this optional add-on.
+
 Agent Skills support is **disabled by default** (`ENABLE_SKILLS=false` / unset) so self-hosters who only want personal data tables never see extra tools, SEP-2640 capabilities, or a `skills` schema in Postgres.
 
 Set `ENABLE_SKILLS=true` to opt in:
